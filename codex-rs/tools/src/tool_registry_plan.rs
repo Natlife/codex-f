@@ -307,8 +307,7 @@ pub fn build_tool_registry_plan(
         plan.register_handler(TOOL_SUGGEST_TOOL_NAME, ToolHandlerKind::ToolSuggest);
     }
 
-    if config.has_environment
-        && let Some(apply_patch_tool_type) = &config.apply_patch_tool_type
+    if let Some(apply_patch_tool_type) = &config.apply_patch_tool_type
     {
         match apply_patch_tool_type {
             ApplyPatchToolType::Freeform => {

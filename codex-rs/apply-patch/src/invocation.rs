@@ -163,6 +163,23 @@ pub async fn maybe_parse_apply_patch_verified(
             let mut changes = HashMap::new();
             for hunk in hunks {
                 let path = hunk.resolve_path(&effective_cwd);
+
+                // Sandbox enforcement:
+                // If a sandbox context is active, ensure the path resides within the workspace root.
+                // If the sandbox is disabled or bypassed (DangerFullAccess), allow access to any path.
+                if sandbox.is_some_and(|s| s.should_run_in_sandbox()) && !path.starts_with(&effective_cwd) {
+                    return MaybeApplyPatchVerified::CorrectnessError(
+                        ApplyPatchError::IoError(IoError {
+                            context: format!(
+                                "Path {} is outside the permitted workspace root {}. In sandboxed mode, you can only edit files within the project.",
+                                path.display(),
+                                effective_cwd.display()
+                            ),
+                            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Sandbox violation"),
+                        }),
+                    );
+                }
+
                 match hunk {
                     Hunk::AddFile { contents, .. } => {
                         changes.insert(

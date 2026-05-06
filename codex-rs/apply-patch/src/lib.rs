@@ -273,6 +273,15 @@ async fn apply_hunks_to_files(
     for hunk in hunks {
         let affected_path = hunk.path().to_path_buf();
         let path_abs = hunk.resolve_path(cwd);
+
+        // Sandbox enforcement for standalone CLI
+        if sandbox.is_some_and(|s| s.should_run_in_sandbox()) && !path_abs.starts_with(cwd) {
+            anyhow::bail!(
+                "Path {} is outside the permitted directory {}",
+                path_abs.display(),
+                cwd.display()
+            );
+        }
         match hunk {
             Hunk::AddFile { contents, .. } => {
                 write_file_with_missing_parent_retry(

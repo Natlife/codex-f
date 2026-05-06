@@ -186,7 +186,8 @@ impl ModelProviderInfo {
         let default_base_url = if matches!(auth_mode, Some(AuthMode::Chatgpt)) {
             "https://chatgpt.com/backend-api/codex"
         } else {
-            "https://api.openai.com/v1"
+            // "https://api.openai.com/v1"
+            "http://localhost:1234/v1"
         };
         let base_url = self
             .base_url
