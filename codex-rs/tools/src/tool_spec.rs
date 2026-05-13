@@ -153,6 +153,28 @@ pub fn create_tools_json_for_responses_api(
     Ok(tools_json)
 }
 
+/// Returns JSON values that are compatible with Tool Calling in the Chat API:
+/// https://platform.openai.com/docs/guides/function-calling
+pub fn create_tools_json_for_chat_api(tools: &[ToolSpec]) -> Result<Vec<Value>, serde_json::Error> {
+    let mut tools_json = Vec::new();
+
+    for tool in tools {
+        if let ToolSpec::Function(func) = tool {
+            tools_json.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": func.name,
+                    "description": func.description,
+                    "parameters": func.parameters,
+                    "strict": func.strict,
+                }
+            }));
+        }
+    }
+
+    Ok(tools_json)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ResponsesApiWebSearchFilters {
     #[serde(skip_serializing_if = "Option::is_none")]

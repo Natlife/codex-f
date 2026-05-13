@@ -431,7 +431,7 @@ async fn derive_new_contents_from_chunks(
         original_lines.pop();
     }
 
-    let replacements = compute_replacements(&original_lines, path_abs.as_path(), chunks)?;
+    let replacements = compute_replacements(&original_lines, path_abs.as_path(), chunks, &original_contents)?;
     let new_lines = apply_replacements(original_lines, &replacements);
     let mut new_lines = new_lines;
     if !new_lines.last().is_some_and(String::is_empty) {
@@ -451,6 +451,7 @@ fn compute_replacements(
     original_lines: &[String],
     path: &Path,
     chunks: &[UpdateFileChunk],
+    original_contents: &str,
 ) -> std::result::Result<Vec<(usize, usize, Vec<String>)>, ApplyPatchError> {
     let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
     let mut line_index: usize = 0;
@@ -525,9 +526,10 @@ fn compute_replacements(
             line_index = start_idx + pattern.len();
         } else {
             return Err(ApplyPatchError::ComputeReplacements(format!(
-                "Failed to find expected lines in {}:\n{}",
-                path.display(),
-                chunk.old_lines.join("\n"),
+                "Failed to find expected lines in {path}. The context lines in your patch do not match the actual file content.\n\nYou tried to match:\n{tried}\n\nActual file content:\n{actual}\n\nPlease re-read the file and retry with correct context lines.",
+                path = path.display(),
+                tried = chunk.old_lines.join("\n"),
+                actual = original_contents,
             )));
         }
     }

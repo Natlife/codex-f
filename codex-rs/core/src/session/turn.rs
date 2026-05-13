@@ -1910,6 +1910,13 @@ async fn try_run_sampling_request(
             Some(Ok(event)) => event,
             Some(Err(err)) => break Err(err),
             None => {
+                if active_item.is_some() || last_agent_message.is_some() || needs_follow_up {
+                    warn!("stream closed before response.completed; treating as success since progress was made");
+                    break Ok(SamplingRequestResult {
+                        needs_follow_up,
+                        last_agent_message,
+                    });
+                }
                 break Err(CodexErr::Stream(
                     "stream closed before response.completed".into(),
                     None,

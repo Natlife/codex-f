@@ -20,7 +20,6 @@ use crate::tools::context::ToolPayload;
 use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::handlers::apply_granted_turn_permissions;
-use crate::tools::handlers::parse_arguments;
 use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::registry::ToolHandler;
@@ -47,6 +46,68 @@ use codex_tools::ApplyPatchToolArgs;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 const APPLY_PATCH_ARGUMENT_DIFF_BUFFER_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Extract the patch body from tool call arguments coming from a Chat-API local LLM.
+///
+/// Local LLMs often deviate from the strict schema. We try several strategies:
+///  1. Standard `{"input": "..."}` schema (the expected format).
+///  2. Alternative common keys: `patch`, `content`, `patch_content`, `text`, `command`.
+///  3. The raw arguments string itself, if it looks like a patch body.
+///  4. The raw string wrapped as `apply_patch <body>`.
+fn extract_patch_from_arguments(arguments: &str) -> Result<String, FunctionCallError> {
+    // Strategy 1: Standard JSON with "input" field.
+    if let Ok(args) = serde_json::from_str::<ApplyPatchToolArgs>(arguments) {
+        if !args.input.is_empty() {
+            return Ok(args.input);
+        }
+    }
+
+    // Strategy 2: JSON object — try common alternative key names.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(arguments) {
+        for key in &["patch", "content", "patch_content", "text", "command", "body"] {
+            if let Some(serde_json::Value::String(s)) = map.get(*key) {
+                if !s.is_empty() {
+                    return Ok(s.clone());
+                }
+            }
+        }
+        // If the JSON object only has one key with a string value, use it.
+        let string_values: Vec<String> = map
+            .values()
+            .filter_map(|v| {
+                if let serde_json::Value::String(s) = v {
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if string_values.len() == 1 && !string_values[0].is_empty() {
+            return Ok(string_values[0].clone());
+        }
+    }
+
+    // Strategy 3: Raw string that already is a patch body.
+    let trimmed = arguments.trim();
+    if trimmed.contains("*** Begin Patch") || trimmed.contains("*** Add File:") || trimmed.contains("*** Update File:") {
+        return Ok(trimmed.to_string());
+    }
+
+    // Strategy 4: Fallback — pass as-is and let the downstream parser give a meaningful error.
+    if !arguments.trim().is_empty() {
+        return Err(FunctionCallError::RespondToModel(format!(
+            "apply_patch: could not extract patch body from arguments. \
+             Expected JSON with an 'input' field containing the patch, e.g. \
+             {{\"input\": \"*** Begin Patch\\n*** Update File: <path>\\n@@\\n- old\\n+ new\\n*** End Patch\"}}. \
+             Got: {arguments}"
+        )));
+    }
+
+    Err(FunctionCallError::RespondToModel(
+        "apply_patch: received empty arguments".to_string(),
+    ))
+}
+
 
 pub struct ApplyPatchHandler;
 
@@ -306,8 +367,7 @@ impl ToolHandler for ApplyPatchHandler {
 
         let patch_input = match payload {
             ToolPayload::Function { arguments } => {
-                let args: ApplyPatchToolArgs = parse_arguments(&arguments)?;
-                args.input
+                extract_patch_from_arguments(&arguments)?
             }
             ToolPayload::Custom { input } => input,
             _ => {

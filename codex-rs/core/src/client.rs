@@ -34,6 +34,13 @@ use std::sync::atomic::Ordering;
 use crate::agent_identity::RegisteredAgentTask;
 use codex_api::ApiError;
 use codex_api::AuthProvider;
+use codex_api::ChatClient as ApiChatClient;
+use codex_api::ChatCompletionMessage as ApiChatCompletionMessage;
+use codex_api::ChatCompletionRequest as ApiChatCompletionRequest;
+use codex_api::ChatImageUrl as ApiChatImageUrl;
+use codex_api::ChatMessageContent as ApiChatMessageContent;
+use codex_api::ChatMessagePart as ApiChatMessagePart;
+use codex_api::ChatOptions as ApiChatOptions;
 use codex_api::CompactClient as ApiCompactClient;
 use codex_api::CompactionInput as ApiCompactionInput;
 use codex_api::Compression;
@@ -81,6 +88,7 @@ use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::W3cTraceContext;
+use codex_tools::create_tools_json_for_chat_api;
 use codex_tools::create_tools_json_for_responses_api;
 use eventsource_stream::Event;
 use eventsource_stream::EventStreamError;
@@ -1550,7 +1558,195 @@ impl ModelClientSession {
                 )
                 .await
             }
+            WireApi::Chat => {
+                self.stream_chat_api(
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    effort,
+                    summary,
+                    service_tier,
+                    turn_metadata_header,
+                )
+                .await
+            }
         }
+    }
+
+    async fn stream_chat_api(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        session_telemetry: &SessionTelemetry,
+        _effort: Option<ReasoningEffortConfig>,
+        _summary: ReasoningSummaryConfig,
+        _service_tier: Option<ServiceTier>,
+        turn_metadata_header: Option<&str>,
+    ) -> Result<ResponseStream> {
+        let client_setup = self
+            .client
+            .current_client_setup(self.agent_task.as_ref())
+            .await?;
+        let transport = ReqwestTransport::new(build_reqwest_client());
+        let request_auth_context = AuthRequestTelemetryContext::new(
+            client_setup.auth.as_ref().map(CodexAuth::auth_mode),
+            client_setup.api_auth.as_ref(),
+            PendingUnauthorizedRetry::default(),
+        );
+
+        let (request_telemetry, _) = Self::build_streaming_telemetry(
+            session_telemetry,
+            request_auth_context,
+            RequestRouteTelemetry::for_endpoint("chat/completions"),
+            self.client.state.auth_env_telemetry.clone(),
+        );
+
+        let options = self.build_chat_options(turn_metadata_header);
+        let request = self.build_chat_request(prompt, model_info)?;
+
+        let client = ApiChatClient::new(
+            transport,
+            client_setup.api_provider,
+            client_setup.api_auth,
+        )
+        .with_telemetry(Some(request_telemetry), None);
+
+        let stream = client.stream_request(request, options).await.map_err(map_api_error)?;
+        let (stream, _) = map_response_stream(stream, session_telemetry.clone());
+        Ok(stream)
+    }
+
+    fn build_chat_options(&self, turn_metadata_header: Option<&str>) -> ApiChatOptions {
+        let turn_metadata_header = parse_turn_metadata_header(turn_metadata_header);
+        let conversation_id = self.client.state.conversation_id.to_string();
+        ApiChatOptions {
+            conversation_id: Some(conversation_id),
+            session_source: Some(self.client.state.session_source.clone()),
+            extra_headers: {
+                let mut headers = build_responses_headers(
+                    self.client.state.beta_features_header.as_deref(),
+                    Some(&self.turn_state),
+                    turn_metadata_header.as_ref(),
+                );
+                headers.extend(self.client.build_responses_identity_headers());
+                headers
+            },
+            compression: Compression::None,
+            turn_state: Some(Arc::clone(&self.turn_state)),
+        }
+    }
+
+    fn build_chat_request(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+    ) -> Result<ApiChatCompletionRequest> {
+        let mut messages = Vec::new();
+
+        // System instructions
+        messages.push(ApiChatCompletionMessage {
+            role: "system".to_string(),
+            content: Some(ApiChatMessageContent::Text(
+                prompt.base_instructions.text.clone(),
+            )),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+
+        // Map Prompt items to Chat messages
+        for item in &prompt.input {
+            match item {
+                ResponseItem::Message { role, content, .. } => {
+                    let mut parts = Vec::new();
+                    for part in content {
+                        match part {
+                            codex_protocol::models::ContentItem::InputText { text } => {
+                                parts.push(ApiChatMessagePart::Text { text: text.clone() });
+                            }
+                            codex_protocol::models::ContentItem::OutputText { text } => {
+                                parts.push(ApiChatMessagePart::Text { text: text.clone() });
+                            }
+                            codex_protocol::models::ContentItem::InputImage {
+                                image_url,
+                                detail,
+                            } => {
+                                parts.push(ApiChatMessagePart::ImageUrl {
+                                    image_url: ApiChatImageUrl {
+                                        url: image_url.clone(),
+                                        detail: detail.map(|d| format!("{d:?}").to_lowercase()),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    messages.push(ApiChatCompletionMessage {
+                        role: role.clone(),
+                        content: Some(ApiChatMessageContent::Parts(parts)),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+                ResponseItem::FunctionCall {
+                    name,
+                    arguments,
+                    call_id,
+                    ..
+                } => {
+                    messages.push(ApiChatCompletionMessage {
+                        role: "assistant".to_string(),
+                        content: None,
+                        tool_calls: Some(vec![serde_json::json!({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments,
+                            }
+                        })]),
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+                ResponseItem::FunctionCallOutput { call_id, output } => {
+                    let text = output.text_content().unwrap_or_default();
+                    messages.push(ApiChatCompletionMessage {
+                        role: "tool".to_string(),
+                        content: Some(ApiChatMessageContent::Text(text.to_string())),
+                        tool_calls: None,
+                        tool_call_id: Some(call_id.clone()),
+                        name: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let tools = create_tools_json_for_chat_api(&prompt.tools)?;
+        let has_tools = !tools.is_empty();
+
+        Ok(ApiChatCompletionRequest {
+            model: model_info.slug.clone(),
+            messages,
+            tools: if has_tools { Some(tools) } else { None },
+            tool_choice: if has_tools {
+                Some(serde_json::json!("auto"))
+            } else {
+                None
+            },
+            parallel_tool_calls: if has_tools {
+                Some(prompt.parallel_tool_calls)
+            } else {
+                None
+            },
+            stream: true,
+            stream_options: Some(codex_api::ChatStreamOptions { include_usage: true }),
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+        })
     }
 
     /// Permanently disables WebSockets for this Codex session and resets WebSocket state.

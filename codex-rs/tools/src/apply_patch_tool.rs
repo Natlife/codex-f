@@ -75,7 +75,6 @@ It is important to remember:
 
 - You must include a header with your intended action (Add/Delete/Update)
 - You must prefix new lines with `+` even when creating a new file
-- File references can only be relative, NEVER ABSOLUTE.
 "#;
 
 /// TODO(dylan): deprecate once we get rid of json tool
