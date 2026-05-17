@@ -179,6 +179,118 @@ pub struct ResponsesApiRequest {
     pub client_metadata: Option<HashMap<String, String>>,
 }
 
+#[derive(Debug, Serialize, Clone)]
+pub struct ApiChatRequest {
+    pub model: String,
+    pub messages: Vec<ApiChatMessage>,
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ApiChatTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ApiChatToolChoice>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ApiChatMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ApiChatToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ApiChatTool {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub function: ApiChatFunction,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ApiChatFunction {
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum ApiChatToolChoice {
+    Auto,
+    None,
+    Function {
+        #[serde(rename = "type")]
+        type_: String,
+        function: ApiChatFunctionName,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ApiChatFunctionName {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ApiChatToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub function: ApiChatToolCallFunction,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ApiChatToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ApiChatResponseChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ApiChatResponseChoice>,
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ApiChatResponseChoice {
+    pub index: u32,
+    pub delta: ApiChatResponseDelta,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ApiChatResponseDelta {
+    pub content: Option<String>,
+    pub role: Option<String>,
+    pub tool_calls: Option<Vec<ApiChatResponseToolCall>>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ApiChatResponseToolCall {
+    pub index: u32,
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub type_: Option<String>,
+    pub function: Option<ApiChatResponseToolCallFunction>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ApiChatResponseToolCallFunction {
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+}
+
 impl From<&ResponsesApiRequest> for ResponseCreateWsRequest {
     fn from(request: &ResponsesApiRequest) -> Self {
         Self {

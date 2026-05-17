@@ -1,6 +1,39 @@
 {
   "models": [
     {
+      "slug": "gemini-1.5-flash",
+      "display_name": "Gemini 1.5 Flash",
+      "description": "Fast and versatile model for coding tasks.",
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "supported_in_api": true,
+      "visibility": "list",
+      "priority": 20,
+      "shell_type": "shell_command"
+    },
+    {
+      "slug": "gemini-1.5-pro",
+      "display_name": "Gemini 1.5 Pro",
+      "description": "Powerful model for complex reasoning and coding.",
+      "context_window": 2000000,
+      "max_context_window": 2000000,
+      "supported_in_api": true,
+      "visibility": "list",
+      "priority": 21,
+      "shell_type": "shell_command"
+    },
+    {
+      "slug": "google/gemini-2.0-flash-exp:free",
+      "display_name": "Gemini 2.0 Flash (Free)",
+      "description": "Experimental free model from Google via OpenRouter.",
+      "context_window": 1048576,
+      "max_context_window": 1048576,
+      "supported_in_api": true,
+      "visibility": "list",
+      "priority": 25,
+      "shell_type": "shell_command"
+    },
+    {
       "prefer_websockets": true,
       "support_verbosity": true,
       "default_verbosity": "low",

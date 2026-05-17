@@ -313,10 +313,36 @@ pub async fn run_login_with_device_code_fallback_to_browser(
     }
 }
 
-pub async fn run_login_status(cli_config_overrides: CliConfigOverrides) -> ! {
+pub async fn run_login_status(cli_config_overrides: CliConfigOverrides, json: bool) -> ! {
     let config = load_config_or_exit(cli_config_overrides).await;
 
-    match CodexAuth::from_auth_storage(&config.codex_home, config.cli_auth_credentials_store_mode) {
+    let auth = CodexAuth::from_auth_storage(&config.codex_home, config.cli_auth_credentials_store_mode);
+
+    if json {
+        let status = match auth {
+            Ok(Some(auth)) => {
+                let mode = match auth.auth_mode() {
+                    AuthMode::ApiKey => "api_key",
+                    AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens => "chatgpt",
+                };
+                serde_json::json!({
+                    "logged_in": true,
+                    "auth_mode": mode,
+                })
+            }
+            Ok(None) => serde_json::json!({
+                "logged_in": false,
+            }),
+            Err(e) => serde_json::json!({
+                "logged_in": false,
+                "error": e.to_string(),
+            }),
+        };
+        println!("{}", serde_json::to_string(&status).unwrap());
+        std::process::exit(0);
+    }
+
+    match auth {
         Ok(Some(auth)) => match auth.auth_mode() {
             AuthMode::ApiKey => match auth.get_token() {
                 Ok(api_key) => {

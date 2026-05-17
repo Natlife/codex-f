@@ -1,3 +1,7 @@
 [toolchain]
-channel = "1.93.0"
+#For windows
+channel = "1.93.0-x86_64-pc-windows-msvc"
+
+#For linux
+#channel = "1.93.0"
 components = ["clippy", "rustfmt", "rust-src"]

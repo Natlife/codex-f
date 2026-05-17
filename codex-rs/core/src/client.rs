@@ -32,8 +32,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use crate::agent_identity::RegisteredAgentTask;
-use codex_api::ApiError;
-use codex_api::AuthProvider;
+use codex_api::ChatClient as ApiChatClient;
+use codex_api::ApiChatRequest;
+use codex_api::ApiChatMessage;
+use codex_api::ChatOptions as ApiChatOptions;
 use codex_api::CompactClient as ApiCompactClient;
 use codex_api::CompactionInput as ApiCompactionInput;
 use codex_api::Compression;
@@ -48,6 +50,7 @@ use codex_api::Reasoning;
 use codex_api::RequestTelemetry;
 use codex_api::ReqwestTransport;
 use codex_api::ResponseCreateWsRequest;
+
 use codex_api::ResponsesApiRequest;
 use codex_api::ResponsesClient as ApiResponsesClient;
 use codex_api::ResponsesOptions as ApiResponsesOptions;
@@ -62,6 +65,7 @@ use codex_api::auth_header_telemetry;
 use codex_api::build_conversation_headers;
 use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
+use codex_model_provider_info::WireApi;
 use codex_app_server_protocol::AuthMode;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -106,7 +110,9 @@ use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
 use crate::flags::CODEX_RS_SSE_FIXTURE;
 use crate::util::emit_feedback_auth_recovery_tags;
-use codex_api::map_api_error;
+use codex_api::{
+    map_api_error, ApiChatTool, ApiChatToolCall, ApiChatToolCallFunction, ApiError, AuthProvider,
+};
 use codex_feedback::FeedbackRequestTags;
 use codex_feedback::emit_feedback_request_tags_with_auth_env;
 use codex_login::auth_env_telemetry::AuthEnvTelemetry;
@@ -117,7 +123,6 @@ use codex_model_provider::create_model_provider;
 #[cfg(test)]
 use codex_model_provider_info::DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS;
 use codex_model_provider_info::ModelProviderInfo;
-use codex_model_provider_info::WireApi;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_response_debug_context::extract_response_debug_context;
@@ -1550,6 +1555,112 @@ impl ModelClientSession {
                 )
                 .await
             }
+            WireApi::Chat => {
+                self.stream_chat_api(
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    turn_metadata_header,
+                )
+                .await
+            }
+        }
+    }
+
+    #[instrument(
+        name = "model_client.stream_chat_api",
+        level = "info",
+        skip_all,
+        fields(
+            model = %model_info.slug,
+            wire_api = "chat",
+            transport = "chat_http",
+            http.method = "POST",
+            api.path = "chat/completions"
+        )
+    )]
+    async fn stream_chat_api(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        session_telemetry: &SessionTelemetry,
+        turn_metadata_header: Option<&str>,
+    ) -> Result<ResponseStream> {
+        let auth_manager = self.client.state.provider.auth_manager();
+        let mut auth_recovery = auth_manager
+            .as_ref()
+            .map(AuthManager::unauthorized_recovery);
+        let mut pending_retry = PendingUnauthorizedRetry::default();
+        loop {
+            let client_setup = self
+                .client
+                .current_client_setup(self.agent_task.as_ref())
+                .await?;
+            let reqwest_client = build_reqwest_client();
+            let _transport = ReqwestTransport::new(reqwest_client.clone());
+            let request_auth_context = AuthRequestTelemetryContext::new(
+                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
+                client_setup.api_auth.as_ref(),
+                pending_retry,
+            );
+            let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
+                session_telemetry,
+                request_auth_context,
+                RequestRouteTelemetry::for_endpoint("chat/completions"),
+                self.client.state.auth_env_telemetry.clone(),
+            );
+
+            let responses_request = self.build_responses_request(
+                &client_setup.api_provider,
+                prompt,
+                model_info,
+                None, // No effort support in chat API
+                ReasoningSummaryConfig::Auto,
+                None, // No service tier support
+            )?;
+
+            let chat_request = convert_responses_to_chat_request(responses_request);
+
+            let options = ApiChatOptions {
+                conversation_id: self.client.state.conversation_id.to_string(),
+                session_source: self.client.state.session_source.clone(),
+                extra_headers: build_responses_headers(
+                    self.client.state.beta_features_header.as_deref(),
+                    Some(&self.turn_state),
+                    parse_turn_metadata_header(turn_metadata_header).as_ref(),
+                )
+                .into(),
+                turn_state: self.turn_state.get().cloned(),
+            };
+
+            let client = ApiChatClient::new(
+                Arc::new(reqwest_client),
+                client_setup.api_provider,
+                client_setup.api_auth,
+            )
+            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            let stream_result = client.stream_request(chat_request, options).await;
+
+            match stream_result {
+                Ok(stream) => {
+                    let (stream, _) = map_response_stream(stream, session_telemetry.clone());
+                    return Ok(stream);
+                }
+                Err(ApiError::Transport(
+                    unauthorized_transport @ TransportError::Http { status, .. },
+                )) if status == StatusCode::UNAUTHORIZED => {
+                    pending_retry = PendingUnauthorizedRetry::from_recovery(
+                        handle_unauthorized(
+                            unauthorized_transport,
+                            &mut auth_recovery,
+                            session_telemetry,
+                        )
+                        .await?,
+                    );
+                    continue;
+                }
+                Err(err) => return Err(map_api_error(err)),
+            }
         }
     }
 
@@ -1600,8 +1711,8 @@ fn build_responses_headers(
         headers.insert("x-codex-beta-features", header_value);
     }
     if let Some(turn_state) = turn_state
-        && let Some(state) = turn_state.get()
-        && let Ok(header_value) = HeaderValue::from_str(state)
+        && let Some(token) = turn_state.get()
+        && let Ok(header_value) = HeaderValue::from_str(token)
     {
         headers.insert(X_CODEX_TURN_STATE_HEADER, header_value);
     }
@@ -1609,6 +1720,145 @@ fn build_responses_headers(
         headers.insert(X_CODEX_TURN_METADATA_HEADER, header_value.clone());
     }
     headers
+}
+
+fn convert_responses_to_chat_request(request: ResponsesApiRequest) -> ApiChatRequest {
+    let mut messages = Vec::new();
+    if !request.instructions.is_empty() {
+        messages.push(ApiChatMessage {
+            role: "system".to_string(),
+            content: request.instructions,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    for item in request.input {
+        match item {
+            ResponseItem::Message {
+                role,
+                content,
+                ..
+            } => {
+                let mut text = String::new();
+                for content_item in content {
+                    match content_item {
+                        codex_protocol::models::ContentItem::InputText { text: t } => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&t);
+                        }
+                        codex_protocol::models::ContentItem::OutputText { text: t } => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&t);
+                        }
+                        _ => {}
+                    }
+                }
+
+                messages.push(ApiChatMessage {
+                    role,
+                    content: text,
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+            ResponseItem::FunctionCall {
+                name,
+                arguments,
+                call_id,
+                ..
+            } => {
+                messages.push(ApiChatMessage {
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    tool_calls: Some(vec![ApiChatToolCall {
+                        id: call_id,
+                        type_: "function".to_string(),
+                        function: ApiChatToolCallFunction { name, arguments },
+                    }]),
+                    tool_call_id: None,
+                });
+            }
+            ResponseItem::FunctionCallOutput {
+                call_id,
+                output,
+                ..
+            } => {
+                messages.push(ApiChatMessage {
+                    role: "tool".to_string(),
+                    content: output.body.to_text().unwrap_or_default(),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id),
+                });
+            }
+            ResponseItem::CustomToolCall {
+                name,
+                input,
+                call_id,
+                ..
+            } => {
+                messages.push(ApiChatMessage {
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    tool_calls: Some(vec![ApiChatToolCall {
+                        id: call_id,
+                        type_: "function".to_string(),
+                        function: ApiChatToolCallFunction {
+                            name,
+                            arguments: input,
+                        },
+                    }]),
+                    tool_call_id: None,
+                });
+            }
+            ResponseItem::CustomToolCallOutput {
+                call_id,
+                output,
+                ..
+            } => {
+                messages.push(ApiChatMessage {
+                    role: "tool".to_string(),
+                    content: output.body.to_text().unwrap_or_default(),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let tools = request
+        .tools
+        .into_iter()
+        .filter_map(|t| serde_json::from_value::<ApiChatTool>(t).ok())
+        .collect();
+
+    let tool_choice = match request.tool_choice.as_str() {
+        "auto" => Some(codex_api::ApiChatToolChoice::Auto),
+        "none" => Some(codex_api::ApiChatToolChoice::None),
+        name if !name.is_empty() => Some(codex_api::ApiChatToolChoice::Function {
+            type_: "function".to_string(),
+            function: codex_api::ApiChatFunctionName {
+                name: name.to_string(),
+            },
+        }),
+        _ => None,
+    };
+
+    ApiChatRequest {
+        model: request.model,
+        messages,
+        stream: request.stream,
+        temperature: None,
+        max_tokens: None,
+        stop: Vec::new(),
+        tools,
+        tool_choice,
+    }
 }
 
 fn subagent_header_value(session_source: &SessionSource) -> Option<String> {

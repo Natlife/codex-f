@@ -496,6 +496,24 @@ pub fn read_codex_api_key_from_env() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub const GEMINI_API_KEY_ENV_VAR: &str = "GEMINI_API_KEY";
+
+pub fn read_gemini_api_key_from_env() -> Option<String> {
+    env::var(GEMINI_API_KEY_ENV_VAR)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+pub const OPENROUTER_API_KEY_ENV_VAR: &str = "OPENROUTER_API_KEY";
+
+pub fn read_openrouter_api_key_from_env() -> Option<String> {
+    env::var(OPENROUTER_API_KEY_ENV_VAR)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Delete the auth.json file inside `codex_home` if it exists. Returns `Ok(true)`
 /// if a file was removed, `Ok(false)` if no auth file was present.
 pub fn logout(
@@ -697,8 +715,16 @@ fn load_auth(
     };
 
     // API key via env var takes precedence over any other auth method.
-    if enable_codex_api_key_env && let Some(api_key) = read_codex_api_key_from_env() {
-        return Ok(Some(CodexAuth::from_api_key(api_key.as_str())));
+    if enable_codex_api_key_env {
+        if let Some(api_key) = read_codex_api_key_from_env() {
+            return Ok(Some(CodexAuth::from_api_key(api_key.as_str())));
+        }
+        if let Some(api_key) = read_gemini_api_key_from_env() {
+            return Ok(Some(CodexAuth::from_api_key(api_key.as_str())));
+        }
+        if let Some(api_key) = read_openrouter_api_key_from_env() {
+            return Ok(Some(CodexAuth::from_api_key(api_key.as_str())));
+        }
     }
 
     // External ChatGPT auth tokens live in the in-memory (ephemeral) store. Always check this
