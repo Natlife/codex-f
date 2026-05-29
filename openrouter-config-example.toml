@@ -1,0 +1,51 @@
+# ── OpenRouter Provider Config cho codex-f ────────────────────────────────────
+# Copy file này vào: ~/.codex/config.toml (hoặc merge vào config.toml đã có)
+#
+# CÁCH DÙNG:
+#   1. Copy section [model_providers.openrouter] vào ~/.codex/config.toml
+#   2. Set env var: set OPENROUTER_API_KEY=sk-or-xxxx
+#   3. Chạy: codex --provider openrouter --model openai/gpt-oss-120b "prompt"
+#
+# Lấy API key miễn phí tại: https://openrouter.ai/keys
+# ─────────────────────────────────────────────────────────────────────────────
+
+[model_providers.openrouter]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+# API key đọc từ env OPENROUTER_API_KEY
+env_key = "OPENROUTER_API_KEY"
+env_key_instructions = "Get a free API key at https://openrouter.ai/keys then set OPENROUTER_API_KEY=sk-or-xxxx"
+requires_openai_auth = false
+supports_websockets = false
+wire_api = "responses"
+
+[model_providers.openrouter.http_headers]
+"HTTP-Referer" = "https://fpt.edu.vn"
+"X-Title" = "FPT F-Agent"
+
+# ── Model IDs hữu ích trên OpenRouter ─────────────────────────────────────────
+# Dùng với: codex --provider openrouter --model <model_id>
+#
+# Model ID                                     | Size  | Tool Call | Ghi chú
+# ---------------------------------------------|-------|-----------|----------
+# openai/gpt-oss-120b                          | 120B  | Có        | Mạnh, free tier
+# openai/gpt-oss-20b                           | 20B   | Có        | Nhanh hơn 120B
+# meta-llama/llama-3.1-70b-instruct:free       | 70B   | Có        | Free không giới hạn
+# qwen/qwen-2.5-coder-32b-instruct             | 32B   | Có        | Tốt cho coding
+# google/gemini-flash-1.5                      | -     | Có        | Rất nhanh, 1M ctx
+# cohere/command-r-plus                        | 104B  | Có        | Q&A tốt
+# mistralai/mistral-7b-instruct:free           | 7B    | Không     | Nhỏ, nhanh
+#
+# ── QUICK WIN (không cần sửa config.toml) ─────────────────────────────────────
+# Test ngay với binary hiện có mà không cần config:
+#
+#   set OPENAI_BASE_URL=https://openrouter.ai/api/v1
+#   set OPENAI_API_KEY=sk-or-xxxx
+#   codex --model openai/gpt-oss-120b "hello"
+#
+# ── Active mode config ─────────────────────────────────────────────────────────
+# Để set OpenRouter làm mặc định (không cần --provider flag mỗi lần):
+
+[model]
+model_provider = "openrouter"
+model = "openai/gpt-oss-120b"

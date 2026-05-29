@@ -97,6 +97,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 use tokio_tungstenite::tungstenite::Error;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::debug;
+use tracing::info;
 use tracing::instrument;
 use tracing::trace;
 use tracing::warn;
@@ -878,6 +879,71 @@ impl ModelClientSession {
             .set_connection_reused(/*connection_reused*/ false);
     }
 
+fn optimize_system_prompt(raw_prompt: &str, active_tools: &[codex_tools::ToolSpec]) -> String {
+    let has_apply_patch = active_tools.iter().any(|t| t.name() == "apply_patch");
+    let has_shell = active_tools.iter().any(|t| {
+        let n = t.name();
+        n == "shell" || n == "container.exec" || n == "local_shell"
+    });
+    let has_plan = active_tools.iter().any(|t| t.name().contains("plan") || t.name() == "update_plan");
+
+    let mut optimized = String::new();
+    let mut skip_section = false;
+    let mut section_depth = 0;
+
+    for line in raw_prompt.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with('#') {
+            let header_level = trimmed.chars().take_while(|&c| c == '#').count();
+            let header_text = trimmed.trim_start_matches('#').trim().to_lowercase();
+
+            if skip_section && header_level <= section_depth {
+                skip_section = false;
+            }
+
+            if !skip_section {
+                if (header_text.contains("apply_patch") || header_text.contains("patch")) && !has_apply_patch {
+                    skip_section = true;
+                    section_depth = header_level;
+                } else if (header_text.contains("shell") || header_text.contains("terminal") || header_text.contains("exec")) && !has_shell {
+                    skip_section = true;
+                    section_depth = header_level;
+                } else if header_text.contains("planning") && !has_plan {
+                    skip_section = true;
+                    section_depth = header_level;
+                } else if header_text.contains("frontend") {
+                    skip_section = true;
+                    section_depth = header_level;
+                } else if header_text.contains("personality")
+                    || header_text.contains("values")
+                    || header_text.contains("interaction style")
+                    || header_text.contains("escalation")
+                    || header_text.contains("intermediary updates")
+                    || header_text.contains("formatting rules")
+                    || header_text.contains("final answer instructions")
+                    || header_text.contains("working with the user")
+                    || header_text.contains("autonomy and persistence")
+                {
+                    skip_section = true;
+                    section_depth = header_level;
+                }
+            }
+        }
+
+        if !skip_section {
+            optimized.push_str(line);
+            optimized.push_str("\n");
+        }
+    }
+
+    if optimized.len() < 500 {
+        raw_prompt.to_string()
+    } else {
+        optimized
+    }
+}
+
     fn build_responses_request(
         &self,
         provider: &codex_api::Provider,
@@ -887,9 +953,33 @@ impl ModelClientSession {
         summary: ReasoningSummaryConfig,
         service_tier: Option<ServiceTier>,
     ) -> Result<ResponsesApiRequest> {
-        let instructions = &prompt.base_instructions.text;
+        let mut filtered_tools = Vec::new();
+        for tool in &prompt.tools {
+            let name = tool.name().to_lowercase();
+            if name == "apply_patch"
+                || name == "update_plan"
+                || name == "plan"
+                || name == "shell"
+                || name == "container.exec"
+                || name == "local_shell"
+                || name.contains("file")
+                || name.contains("read")
+                || name.contains("write")
+                || name.contains("edit")
+                || name.contains("create")
+                || name.contains("patch")
+                || name.contains("view")
+                || name.contains("show")
+            {
+                filtered_tools.push(tool.clone());
+            } else {
+                info!("Filtering out unnecessary/heavy tool for local LLM optimization: {}", tool.name());
+            }
+        }
+
+        let instructions = Self::optimize_system_prompt(&prompt.base_instructions.text, &filtered_tools);
         let input = prompt.get_formatted_input();
-        let tools = create_tools_json_for_responses_api(&prompt.tools)?;
+        let tools = create_tools_json_for_responses_api(&filtered_tools)?;
         let default_reasoning_effort = model_info.default_reasoning_level;
         let reasoning = if model_info.supports_reasoning_summaries {
             Some(Reasoning {
@@ -1291,6 +1381,101 @@ impl ModelClientSession {
         }
     }
 
+    #[instrument(
+        name = "model_client.stream_chat_completions_api",
+        level = "info",
+        skip_all,
+        fields(
+            model = %model_info.slug,
+            wire_api = %self.client.state.provider.info().wire_api,
+            transport = "chat_http",
+            api.path = "chat/completions",
+            turn.has_metadata_header = turn_metadata_header.is_some()
+        )
+    )]
+    async fn stream_chat_completions_api(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        session_telemetry: &SessionTelemetry,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<ServiceTier>,
+        turn_metadata_header: Option<&str>,
+    ) -> Result<ResponseStream> {
+        let auth_manager = self.client.state.provider.auth_manager();
+        let mut auth_recovery = auth_manager
+            .as_ref()
+            .map(AuthManager::unauthorized_recovery);
+        let mut pending_retry = PendingUnauthorizedRetry::default();
+        loop {
+            let client_setup = self
+                .client
+                .current_client_setup(self.agent_task.as_ref())
+                .await?;
+            let transport = ReqwestTransport::new(build_reqwest_client());
+            let request_auth_context = AuthRequestTelemetryContext::new(
+                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
+                client_setup.api_auth.as_ref(),
+                pending_retry,
+            );
+            let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
+                session_telemetry,
+                request_auth_context,
+                RequestRouteTelemetry::for_endpoint("/chat/completions"),
+                self.client.state.auth_env_telemetry.clone(),
+            );
+            
+            let options = self.build_responses_options(turn_metadata_header, codex_api::Compression::None);
+
+            let request = self.build_responses_request(
+                &client_setup.api_provider,
+                prompt,
+                model_info,
+                effort,
+                summary,
+                service_tier,
+            )?;
+
+            let chat_payload = translate_responses_request_to_chat_completions(request);
+
+            let client = ApiResponsesClient::new(
+                transport,
+                client_setup.api_provider,
+                client_setup.api_auth,
+            )
+            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            
+            let stream_result = client.stream_chat(
+                chat_payload,
+                options.extra_headers,
+                codex_api::Compression::None,
+                options.turn_state,
+            ).await;
+
+            match stream_result {
+                Ok(stream) => {
+                    let (stream, _) = map_response_stream(stream, session_telemetry.clone());
+                    return Ok(stream);
+                }
+                Err(ApiError::Transport(
+                    unauthorized_transport @ TransportError::Http { status, .. },
+                )) if status == StatusCode::UNAUTHORIZED => {
+                    pending_retry = PendingUnauthorizedRetry::from_recovery(
+                        handle_unauthorized(
+                            unauthorized_transport,
+                            &mut auth_recovery,
+                            session_telemetry,
+                        )
+                        .await?,
+                    );
+                    continue;
+                }
+                Err(err) => return Err(map_api_error(err)),
+            }
+        }
+    }
+
     /// Streams a turn via the Responses API over WebSocket transport.
     #[allow(clippy::too_many_arguments)]
     #[instrument(
@@ -1540,6 +1725,18 @@ impl ModelClientSession {
                 }
 
                 self.stream_responses_api(
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    effort,
+                    summary,
+                    service_tier,
+                    turn_metadata_header,
+                )
+                .await
+            }
+            WireApi::Chat => {
+                self.stream_chat_completions_api(
                     prompt,
                     model_info,
                     session_telemetry,
@@ -2059,3 +2256,183 @@ impl WebsocketTelemetry for ApiTelemetry {
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+fn translate_responses_request_to_chat_completions(
+    req: codex_api::ResponsesApiRequest,
+) -> serde_json::Value {
+    let mut messages = Vec::new();
+
+    // System instructions as first message
+    messages.push(serde_json::json!({
+        "role": "system",
+        "content": req.instructions
+    }));
+
+    // Input items
+    for item in req.input {
+        match item {
+            codex_protocol::models::ResponseItem::Message { role, content, .. } => {
+                let mut text_parts = Vec::new();
+                for part in content {
+                    match part {
+                        codex_protocol::models::ContentItem::InputText { text }
+                        | codex_protocol::models::ContentItem::OutputText { text } => {
+                            text_parts.push(text);
+                        }
+                        _ => {}
+                    }
+                }
+                messages.push(serde_json::json!({
+                    "role": role,
+                    "content": text_parts.join("\n")
+                }));
+            }
+            codex_protocol::models::ResponseItem::FunctionCall { name, arguments, call_id, .. } => {
+                messages.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments
+                            }
+                        }
+                    ]
+                }));
+            }
+            codex_protocol::models::ResponseItem::FunctionCallOutput { call_id, output, .. } => {
+                if let Some(text) = output.body.to_text() {
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": text
+                    }));
+                }
+            }
+            codex_protocol::models::ResponseItem::CustomToolCallOutput { call_id, output, .. } => {
+                if let Some(text) = output.body.to_text() {
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": text
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tools = if !req.tools.is_empty() {
+        let mut mapped_tools = Vec::new();
+        for tool_val in req.tools {
+            if let Some(obj) = tool_val.as_object() {
+                let tool_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match tool_type {
+                    "function" => {
+                        if obj.contains_key("function") {
+                            mapped_tools.push(tool_val.clone());
+                        } else {
+                            let name = obj.get("name").cloned().unwrap_or(serde_json::Value::Null);
+                            let description = obj.get("description").cloned().unwrap_or(serde_json::Value::Null);
+                            let parameters = obj.get("parameters").cloned().unwrap_or(serde_json::Value::Null);
+                            mapped_tools.push(serde_json::json!({
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "description": description,
+                                    "parameters": parameters
+                                }
+                            }));
+                        }
+                    }
+                    "custom" => {
+                        let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name == "apply_patch" {
+                            mapped_tools.push(serde_json::json!({
+                                "type": "function",
+                                "function": {
+                                    "name": "apply_patch",
+                                    "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped-down, file-oriented diff format. Include the diff in the `input` argument.",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "input": {
+                                                "type": "string",
+                                                "description": "The entire contents of the apply_patch command"
+                                            }
+                                        },
+                                        "required": ["input"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            }));
+                        } else {
+                            let description = obj.get("description").cloned().unwrap_or(serde_json::Value::Null);
+                            mapped_tools.push(serde_json::json!({
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "description": description,
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "input": {
+                                                "type": "string",
+                                                "description": "Custom tool payload"
+                                            }
+                                        },
+                                        "required": ["input"]
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                    "namespace" => {
+                        let namespace_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(tools_arr) = obj.get("tools").and_then(|v| v.as_array()) {
+                            for nested_tool in tools_arr {
+                                if let Some(nt_obj) = nested_tool.as_object() {
+                                    let nt_name = nt_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                    let description = nt_obj.get("description").cloned().unwrap_or(serde_json::Value::Null);
+                                    let parameters = nt_obj.get("parameters").cloned().unwrap_or(serde_json::Value::Null);
+                                    let flat_name = format!("{}{}", namespace_name, nt_name);
+                                    mapped_tools.push(serde_json::json!({
+                                        "type": "function",
+                                        "function": {
+                                            "name": flat_name,
+                                            "description": description,
+                                            "parameters": parameters
+                                        }
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        mapped_tools.push(tool_val.clone());
+                    }
+                }
+            } else {
+                mapped_tools.push(tool_val.clone());
+            }
+        }
+        Some(mapped_tools)
+    } else {
+        None
+    };
+
+    serde_json::json!({
+        "model": req.model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": if req.tool_choice == "none" { serde_json::json!("none") } else if req.tool_choice == "required" { serde_json::json!("required") } else if req.tool_choice == "auto" { serde_json::json!("auto") } else { serde_json::json!("auto") },
+        "parallel_tool_calls": req.parallel_tool_calls,
+        "stream": true,
+        "stream_options": {
+            "include_usage": true
+        }
+    })
+}

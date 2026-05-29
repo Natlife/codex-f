@@ -1819,7 +1819,8 @@ impl Config {
         let openai_base_url = cfg
             .openai_base_url
             .clone()
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok().filter(|val| !val.trim().is_empty()));
 
         let mut model_providers = built_in_model_providers(openai_base_url);
         // Merge user-defined providers into the built-in list.

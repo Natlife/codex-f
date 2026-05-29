@@ -725,8 +725,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::ApplyPatchFreeform,
         key: "apply_patch_freeform",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        // Promoted to Stable+default: apply_patch is the primary file-editing tool.
+        // Without it, local LLMs (LM Studio / OpenRouter) cannot edit files and
+        // return "the environment doesn't expose an apply_patch function".
+        // Users can still explicitly disable it via config.toml [features] apply_patch_freeform = false.
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::ApplyPatchStreamingEvents,

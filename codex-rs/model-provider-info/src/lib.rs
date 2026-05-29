@@ -45,12 +45,14 @@ pub enum WireApi {
     /// The Responses API exposed by OpenAI at `/v1/responses`.
     #[default]
     Responses,
+    Chat,
 }
 
 impl fmt::Display for WireApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let value = match self {
             Self::Responses => "responses",
+            Self::Chat => "chat",
         };
         f.write_str(value)
     }
@@ -64,8 +66,8 @@ impl<'de> Deserialize<'de> for WireApi {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "responses" => Ok(Self::Responses),
-            "chat" => Err(serde::de::Error::custom(CHAT_WIRE_API_REMOVED_ERROR)),
-            _ => Err(serde::de::Error::unknown_variant(&value, &["responses"])),
+            "chat" => Ok(Self::Chat),
+            _ => Err(serde::de::Error::unknown_variant(&value, &["responses", "chat"])),
         }
     }
 }
@@ -229,7 +231,16 @@ impl ModelProviderInfo {
                     })?;
                 Ok(Some(api_key))
             }
-            None => Ok(None),
+            None => {
+                if self.name == OPENAI_PROVIDER_NAME {
+                    if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
+                        if !api_key.trim().is_empty() {
+                            return Ok(Some(api_key));
+                        }
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -262,6 +273,16 @@ impl ModelProviderInfo {
     }
 
     pub fn create_openai_provider(base_url: Option<String>) -> ModelProviderInfo {
+        let wire_api = if let Some(ref url) = base_url {
+            if url.contains("api.openai.com") {
+                WireApi::Responses
+            } else {
+                WireApi::Chat
+            }
+        } else {
+            WireApi::Responses
+        };
+
         ModelProviderInfo {
             name: OPENAI_PROVIDER_NAME.into(),
             base_url,
@@ -269,7 +290,7 @@ impl ModelProviderInfo {
             env_key_instructions: None,
             experimental_bearer_token: None,
             auth: None,
-            wire_api: WireApi::Responses,
+            wire_api,
             query_params: None,
             http_headers: Some(
                 [("version".to_string(), env!("CARGO_PKG_VERSION").to_string())]
@@ -293,7 +314,10 @@ impl ModelProviderInfo {
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,
             requires_openai_auth: true,
-            supports_websockets: true,
+            // Only the Responses API endpoint supports the WebSocket transport.
+            // For custom base URLs (e.g. OpenRouter) that use the Chat wire API,
+            // WebSockets must be disabled to avoid 500 errors on /responses.
+            supports_websockets: wire_api == WireApi::Responses,
         }
     }
 
@@ -315,6 +339,19 @@ pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
 pub const LMSTUDIO_OSS_PROVIDER_ID: &str = "lmstudio";
 pub const OLLAMA_OSS_PROVIDER_ID: &str = "ollama";
+/// OpenRouter provider ID for user config.toml reference.
+/// Note: Add to `model_providers` in config.toml to use:
+///
+/// ```toml
+/// [model_providers.openrouter]
+/// name = "OpenRouter"
+/// base_url = "https://openrouter.ai/api/v1"
+/// env_key = "OPENROUTER_API_KEY"
+/// [model_providers.openrouter.http_headers]
+/// "HTTP-Referer" = "https://fpt.edu.vn"
+/// "X-Title" = "FPT F-Agent"
+/// ```
+pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
 
 /// Built-in default provider list.
 pub fn built_in_model_providers(

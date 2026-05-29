@@ -148,4 +148,55 @@ impl<T: HttpTransport> ResponsesClient<T> {
             turn_state,
         ))
     }
+
+    #[instrument(
+        name = "responses.stream_chat",
+        level = "info",
+        skip_all,
+        fields(
+            transport = "responses_http",
+            http.method = "POST",
+            api.path = "chat/completions",
+            turn.has_state = turn_state.is_some()
+        )
+    )]
+    pub async fn stream_chat(
+        &self,
+        body: Value,
+        extra_headers: HeaderMap,
+        compression: Compression,
+        turn_state: Option<Arc<OnceLock<String>>>,
+    ) -> Result<ResponseStream, ApiError> {
+        let request_compression = match compression {
+            Compression::None => RequestCompression::None,
+            Compression::Zstd => RequestCompression::Zstd,
+        };
+
+        let mut stream_response = self
+            .session
+            .stream_with(
+                Method::POST,
+                "chat/completions",
+                extra_headers,
+                Some(body),
+                |req| {
+                    req.headers.insert(
+                        http::header::ACCEPT,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    req.compression = request_compression;
+                },
+            )
+            .await?;
+
+        // Translate the SSE chat completions stream to a Responses API stream!
+        stream_response.bytes = crate::sse::responses::translate_chat_stream(stream_response.bytes);
+
+        Ok(spawn_response_stream(
+            stream_response,
+            self.session.provider().stream_idle_timeout,
+            self.sse_telemetry.clone(),
+            turn_state,
+        ))
+    }
 }

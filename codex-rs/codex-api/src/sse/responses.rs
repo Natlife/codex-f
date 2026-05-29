@@ -501,6 +501,163 @@ fn rate_limit_regex() -> &'static regex_lite::Regex {
     })
 }
 
+pub fn translate_chat_stream(
+    byte_stream: ByteStream,
+) -> ByteStream {
+    let mut sse_stream = byte_stream.eventsource();
+    let s = async_stream::stream! {
+        let mut response_id = "chatcmpl-unknown".to_string();
+        let mut first = true;
+        let mut accumulated_text = String::new();
+        
+        let mut tool_id = None;
+        let mut tool_name = String::new();
+        let mut tool_args = String::new();
+
+        while let Some(event_res) = sse_stream.next().await {
+            let event = match event_res {
+                Ok(ev) => ev,
+                Err(e) => {
+                    yield Err(TransportError::Network(e.to_string()));
+                    return;
+                }
+            };
+
+            let data = event.data;
+            if data == "[DONE]" {
+                break;
+            }
+
+            let chunk: serde_json::Value = match serde_json::from_str(&data) {
+                Ok(val) => val,
+                Err(_) => continue,
+            };
+
+            if let Some(id) = chunk.get("id").and_then(|v| v.as_str()) {
+                response_id = id.to_string();
+            }
+
+            if first {
+                first = false;
+                // Emit response.created
+                let created = serde_json::json!({
+                    "type": "response.created",
+                    "response": { "id": response_id }
+                });
+                yield Ok(bytes::Bytes::from(format!("event: response.created\ndata: {created}\n\n")));
+
+                // Emit response.output_item.added
+                let added = serde_json::json!({
+                    "type": "response.output_item.added",
+                    "item": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": []
+                    }
+                });
+                yield Ok(bytes::Bytes::from(format!("event: response.output_item.added\ndata: {added}\n\n")));
+            }
+
+            // Extract choices
+            if let Some(choices) = chunk.get("choices").and_then(|v| v.as_array()) {
+                if let Some(choice) = choices.first() {
+                    if let Some(delta) = choice.get("delta") {
+                        // Handle text content
+                        if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                            accumulated_text.push_str(content);
+                            let text_delta = serde_json::json!({
+                                "type": "response.output_text.delta",
+                                "delta": content
+                            });
+                            yield Ok(bytes::Bytes::from(format!("event: response.output_text.delta\ndata: {text_delta}\n\n")));
+                        }
+
+                        // Handle tool calls
+                        if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            if let Some(tool_call) = tool_calls.first() {
+                                if let Some(id) = tool_call.get("id").and_then(|v| v.as_str()) {
+                                    tool_id = Some(id.to_string());
+                                }
+                                if let Some(func) = tool_call.get("function") {
+                                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                        tool_name.push_str(name);
+                                    }
+                                    if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                        tool_args.push_str(args);
+                                        // Emit delta
+                                        let ctc_id = tool_id.clone().unwrap_or_else(|| "ctc_unknown".to_string());
+                                        let call_delta = serde_json::json!({
+                                            "type": "response.custom_tool_call_input.delta",
+                                            "item_id": ctc_id,
+                                            "call_id": ctc_id,
+                                            "delta": args
+                                        });
+                                        yield Ok(bytes::Bytes::from(format!("event: response.custom_tool_call_input.delta\ndata: {call_delta}\n\n")));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check usage
+            if let Some(usage_val) = chunk.get("usage") {
+                let completed = serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": response_id.clone(),
+                        "usage": usage_val
+                    }
+                });
+                yield Ok(bytes::Bytes::from(format!("event: response.completed\ndata: {completed}\n\n")));
+                return;
+            }
+        }
+
+        // Stream ended, emit final output_item.done
+        if let Some(tid) = tool_id {
+            let done = serde_json::json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "name": tool_name,
+                    "arguments": tool_args,
+                    "call_id": tid
+                }
+            });
+            yield Ok(bytes::Bytes::from(format!("event: response.output_item.done\ndata: {done}\n\n")));
+        } else {
+            let done = serde_json::json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": accumulated_text
+                        }
+                    ]
+                }
+            });
+            yield Ok(bytes::Bytes::from(format!("event: response.output_item.done\ndata: {done}\n\n")));
+        }
+
+        // Emit final response.completed if not done yet
+        let completed = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "usage": null
+            }
+        });
+        yield Ok(bytes::Bytes::from(format!("event: response.completed\ndata: {completed}\n\n")));
+    };
+
+    Box::pin(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

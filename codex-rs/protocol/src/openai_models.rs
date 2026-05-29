@@ -422,9 +422,101 @@ impl From<&ModelUpgrade> for ModelInfoUpgrade {
 }
 
 /// Response wrapper for `/models`.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema, Default)]
+///
+/// Supports two response formats:
+/// - Codex App-Server: `{"models": [...]}`
+/// - OpenAI-compatible (OpenRouter, LM Studio, etc.): `{"data": [...]}`
+#[derive(Debug, Clone, PartialEq, Eq, TS, JsonSchema, Default)]
 pub struct ModelsResponse {
     pub models: Vec<ModelInfo>,
+}
+
+impl Serialize for ModelsResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ModelsResponse", 1)?;
+        state.serialize_field("models", &self.models)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelsResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawModelsResponse {
+            /// Codex App-Server format
+            models: Option<Vec<ModelInfo>>,
+            /// OpenAI-compatible format (OpenRouter, LM Studio, etc.)
+            data: Option<Vec<OpenAiModelEntry>>,
+        }
+
+        /// Minimal subset of the OpenAI `/models` list entry.
+        #[derive(Deserialize)]
+        struct OpenAiModelEntry {
+            id: String,
+            #[serde(default)]
+            context_length: Option<i64>,
+        }
+
+        let raw = RawModelsResponse::deserialize(deserializer)?;
+
+        let models = if let Some(m) = raw.models {
+            // Codex App-Server response – use as-is.
+            m
+        } else if let Some(entries) = raw.data {
+            // OpenAI-compatible response – synthesise minimal ModelInfo values so
+            // the rest of the pipeline can proceed without crashing.
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let slug = entry.id.clone();
+                    ModelInfo {
+                        display_name: slug.clone(),
+                        slug,
+                        description: None,
+                        default_reasoning_level: None,
+                        supported_reasoning_levels: Vec::new(),
+                        shell_type: ConfigShellToolType::ShellCommand,
+                        visibility: ModelVisibility::List,
+                        supported_in_api: true,
+                        priority: 1,
+                        additional_speed_tiers: Vec::new(),
+                        availability_nux: None,
+                        upgrade: None,
+                        base_instructions: String::new(),
+                        model_messages: None,
+                        supports_reasoning_summaries: false,
+                        default_reasoning_summary: Default::default(),
+                        support_verbosity: false,
+                        default_verbosity: None,
+                        apply_patch_tool_type: None,
+                        web_search_tool_type: WebSearchToolType::Text,
+                        truncation_policy: TruncationPolicyConfig::bytes(10_000),
+                        supports_parallel_tool_calls: false,
+                        supports_image_detail_original: false,
+                        context_window: entry.context_length.or(Some(128_000)),
+                        max_context_window: entry.context_length.or(Some(128_000)),
+                        auto_compact_token_limit: None,
+                        effective_context_window_percent: 95,
+                        experimental_supported_tools: Vec::new(),
+                        input_modalities: default_input_modalities(),
+                        used_fallback_model_metadata: true,
+                        supports_search_tool: false,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(ModelsResponse { models })
+    }
 }
 
 // convert ModelInfo to ModelPreset

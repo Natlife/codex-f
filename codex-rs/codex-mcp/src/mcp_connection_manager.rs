@@ -1221,7 +1221,10 @@ impl McpConnectionManager {
         let all_tools = self.list_all_tools().await;
         all_tools
             .into_values()
-            .find(|tool| tool.canonical_tool_name() == *tool_name)
+            .find(|tool| {
+                let canonical = tool.canonical_tool_name();
+                canonical == *tool_name || canonical.display() == tool_name.display()
+            })
     }
 }
 
